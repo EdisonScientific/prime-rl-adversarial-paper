@@ -1,3 +1,4 @@
+import re
 from typing import Any
 
 import verifiers as vf
@@ -44,6 +45,11 @@ class DeslopGeneratorEnv(GeneratorEnv):
             eval_dataset=Dataset.from_list(sft_examples(data_dir, "validation", 128, max_chars, seed)),
             require_reasoning=require_reasoning,
         )
+
+    def adversarial_question(self, example: dict[str, Any]) -> str:
+        """The task as the judge sees it: the generator's prompt without its <context> block. The instruction, structure
+        and facts stay, so the judge can still catch made-up or missing content, and its input is about half as long."""
+        return re.sub(r"<context>.*?</context>\s*", "", super().adversarial_question(example), flags=re.DOTALL)
 
     def adversarial_candidate_answer(self, completion: Any) -> str | None:
         if not self.reasoning_ok(completion):
