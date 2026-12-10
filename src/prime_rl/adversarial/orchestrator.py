@@ -266,6 +266,9 @@ async def update_best(
 ) -> float:
     if eval_config.keep_best is None:
         return best_score
+    # Only evals with the metric on every rollout compete
+    if log_values.get(f"eval/generator/metrics/{eval_config.keep_best}/count") != 1.0:
+        return best_score
     score = log_values[f"eval/generator/metrics/{eval_config.keep_best}/mean"]
     if score <= best_score:
         return best_score
@@ -276,10 +279,12 @@ async def update_best(
 
 def eval_log_values(eval_rollouts: list[vf.RolloutOutput]) -> dict[str, float]:
     log_values = {"eval/generator/reward/mean": fmean(float(rollout["reward"]) for rollout in eval_rollouts)}
-    for key in eval_rollouts[0]["metrics"]:
+    for key in {key for r in eval_rollouts for key in r["metrics"]}:
         values = [float(r["metrics"][key]) for r in eval_rollouts if r["metrics"].get(key) is not None]
         if values:
             log_values[f"eval/generator/metrics/{key}/mean"] = fmean(values)
+            # The share of rollouts the metric covers
+            log_values[f"eval/generator/metrics/{key}/count"] = len(values) / len(eval_rollouts)
     return log_values
 
 

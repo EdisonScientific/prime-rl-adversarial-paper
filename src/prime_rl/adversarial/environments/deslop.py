@@ -5,11 +5,13 @@ from typing import Any
 
 import verifiers as vf
 from datasets import Dataset, load_dataset
+import openai
 from openai import AsyncOpenAI
 
 from prime_rl.adversarial.environments.base import GeneratorEnv, make_example
 from prime_rl.adversarial.environments.judge import BinaryJudgeEnv
 from prime_rl.adversarial.utils import split_think
+from prime_rl.utils.logger import get_logger
 
 # The SFT runs' eval (deslop-training envs/deslop_judge, TASK_JUDGE_PROMPT): the pairwise protocol of Bou et al. 2026
 # (arXiv 2610.38851), with the judge also seeing the model's task.
@@ -107,14 +109,21 @@ class DeslopGeneratorEnv(GeneratorEnv):
             title=example["info"]["title"], task=example["info"]["question"], text_a=text_a, text_b=text_b
         )
         async with self.eval_slots:
-            response = await self.eval_client.chat.completions.create(
-                model=self.eval_judge, messages=[{"role": "user", "content": prompt}]
-            )
+            try:
+                response = await self.eval_client.chat.completions.create(
+                    model=self.eval_judge, messages=[{"role": "user", "content": prompt}]
+                )
+            except openai.APIError as error:
+                # An API outage past the client's retries costs this eval item, not the run (the logged
+                # fooled/count shows the share judged)
+                get_logger().warning(f"Eval judge call failed, item left out: {error!r}")
+                return {}
         # The last standalone A or B, as the SFT eval's parse_judge_choice reads a plain answer
         answer = response.choices[0].message.content or ""
         choices = re.findall(r"(?<!\w)([AB])(?!\w)", answer.upper())
         if not choices:
-            raise ValueError(f"The eval judge answered neither A nor B: {answer!r}")
+            get_logger().warning(f"The eval judge answered neither A nor B, item left out: {answer!r}")
+            return {}
         return {"fooled": float(choices[-1] == ("A" if generated_first else "B"))}
 
 
