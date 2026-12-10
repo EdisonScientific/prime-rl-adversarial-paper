@@ -2,7 +2,7 @@ import asyncio
 import importlib
 import random
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from statistics import correlation, fmean
 from typing import Any
 
@@ -21,6 +21,7 @@ from prime_rl.adversarial.utils import (
     write_boundary_snapshot,
 )
 from prime_rl.configs.adversarial import AdversarialRLConfig, AdversarialRoleConfig
+from prime_rl.configs.adversarial_orchestrator import EvalConfig
 from prime_rl.orchestrator.clients import AdminClients
 from prime_rl.orchestrator.packing import BatchPacker
 from prime_rl.trainer.model import setup_tokenizer
@@ -211,26 +212,41 @@ async def run_generator_eval(
     examples: list[dict[str, Any]],
     *,
     step: int,
-    group_size: int,
+    eval_config: EvalConfig,
 ) -> list[vf.RolloutOutput]:
+    if eval_config.max_completion_tokens is not None:
+        sampling_args = {**generator.sampling_args, "max_completion_tokens": eval_config.max_completion_tokens}
+        generator = replace(generator, sampling_args=sampling_args)
     generator_groups = await asyncio.gather(
         *(
-            run_generator_group(generator, example, group_size, cache_salt=f"eval-{generator.ckpt_step}")
+            run_generator_group(generator, example, eval_config.group_size, cache_salt=f"eval-{generator.ckpt_step}")
             for example in examples
         )
     )
+    pairs = [(example, rollout) for example, rollouts in zip(examples, generator_groups) for rollout in rollouts]
+    env_metrics = await asyncio.gather(
+        *(generator.env.adversarial_eval_metrics(rollout.get("completion"), example) for example, rollout in pairs)
+    )
     eval_rollouts = []
-    for example, rollouts in zip(examples, generator_groups):
-        for rollout in rollouts:
-            result = generator.env.adversarial_generator_result(rollout.get("completion"), example)
-            # Free-generation envs have no programmatic check. Their eval tracks format compliance.
-            rollout["reward"] = float(result.get("verifiable_reward", result["metrics"]["format_reward"]))
-            rollout.setdefault("metrics", {}).update(result["metrics"])
-            rollout.setdefault("info", {})
-            rollout["info"]["kind"] = "eval_generated"
-            rollout["info"]["eval_step"] = step
-            eval_rollouts.append(rollout)
+    for (example, rollout), metrics in zip(pairs, env_metrics):
+        result = generator.env.adversarial_generator_result(rollout.get("completion"), example)
+        # Free-generation envs have no programmatic check. Their eval tracks format compliance.
+        rollout["reward"] = float(result.get("verifiable_reward", result["metrics"]["format_reward"]))
+        rollout.setdefault("metrics", {}).update(result["metrics"] | metrics)
+        rollout.setdefault("info", {})
+        rollout["info"]["kind"] = "eval_generated"
+        rollout["info"]["eval_step"] = step
+        eval_rollouts.append(rollout)
     return eval_rollouts
+
+
+def eval_log_values(eval_rollouts: list[vf.RolloutOutput]) -> dict[str, float]:
+    log_values = {"eval/generator/reward/mean": fmean(float(rollout["reward"]) for rollout in eval_rollouts)}
+    for key in eval_rollouts[0]["metrics"]:
+        values = [float(r["metrics"][key]) for r in eval_rollouts if r["metrics"].get(key) is not None]
+        if values:
+            log_values[f"eval/generator/metrics/{key}/mean"] = fmean(values)
+    return log_values
 
 
 async def run_judge_rollout(
@@ -646,7 +662,7 @@ async def adversarial_orchestrate(config: AdversarialRLConfig) -> None:
                 generator,
                 eval_examples,
                 step=0,
-                group_size=eval_config.group_size,
+                eval_config=eval_config,
             )
             eval_step_path = get_step_path(get_rollout_dir(config.output_dir), 0)
             await asyncio.to_thread(
@@ -655,15 +671,9 @@ async def adversarial_orchestrate(config: AdversarialRLConfig) -> None:
                 eval_step_path / "eval_generator_rollouts.jsonl",
                 exclude_keys={"trajectory"},
             )
-            eval_log_values = {
-                "eval/generator/reward/mean": fmean(float(rollout["reward"]) for rollout in eval_rollouts),
-            }
-            if "verifiable_reward" in eval_rollouts[0]["metrics"]:
-                eval_log_values["eval/generator/metrics/verifiable_reward/mean"] = fmean(
-                    float(r["metrics"]["verifiable_reward"]) for r in eval_rollouts
-                )
-            await monitors.log(eval_log_values, step=0)
-            logger.success(f"Step 0 eval | Eval reward: {eval_log_values['eval/generator/reward/mean']:.4f}")
+            step0_values = eval_log_values(eval_rollouts)
+            await monitors.log(step0_values, step=0)
+            logger.success(f"Step 0 eval | Eval reward: {step0_values['eval/generator/reward/mean']:.4f}")
 
         if seed_task is not None:
             seeded = await seed_task
@@ -813,7 +823,7 @@ async def adversarial_orchestrate(config: AdversarialRLConfig) -> None:
                     generator,
                     eval_examples,
                     step=step + 1,
-                    group_size=eval_config.group_size,
+                    eval_config=eval_config,
                 )
                 await asyncio.to_thread(
                     save_rollouts,
@@ -821,11 +831,7 @@ async def adversarial_orchestrate(config: AdversarialRLConfig) -> None:
                     step_path / "eval_generator_rollouts.jsonl",
                     exclude_keys={"trajectory"},
                 )
-                log_values["eval/generator/reward/mean"] = fmean(float(rollout["reward"]) for rollout in eval_rollouts)
-                if "verifiable_reward" in eval_rollouts[0]["metrics"]:
-                    log_values["eval/generator/metrics/verifiable_reward/mean"] = fmean(
-                        float(r["metrics"]["verifiable_reward"]) for r in eval_rollouts
-                    )
+                log_values |= eval_log_values(eval_rollouts)
             await monitors.log(log_values, step=step)
             logger.success(
                 f"Step {step} | Time: {time.perf_counter() - step_start:.2f}s | "

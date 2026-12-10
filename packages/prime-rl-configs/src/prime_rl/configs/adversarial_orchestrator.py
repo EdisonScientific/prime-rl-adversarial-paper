@@ -46,6 +46,7 @@ class EvalConfig(BaseConfig):
     num_examples: int = Field(-1, description="-1 uses all available examples.")
     group_size: int = Field(1, ge=1)
     interval: int = Field(100, ge=1)
+    max_completion_tokens: int | None = Field(None, description="None uses the train sampling's.")
 
 
 WeightBroadcastConfig: TypeAlias = Annotated[

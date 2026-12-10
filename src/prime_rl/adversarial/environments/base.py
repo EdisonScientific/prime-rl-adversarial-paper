@@ -34,6 +34,8 @@ class GeneratorEnv(vf.SingleTurnEnv):
       probability.
     - ``adversarial_judge_prompt(question, candidate)``: the A/B classification
       prompt for the judge.
+    - ``adversarial_eval_metrics(completion, example)``: async, extra
+      per-rollout eval metrics (none by default).
 
     The defaults cover free-generation envs (raw answer text, format-only
     result). Envs with a verifiable reward override the last two hooks.
@@ -86,6 +88,10 @@ class GeneratorEnv(vf.SingleTurnEnv):
     def adversarial_generator_result(self, completion: Any, example: dict[str, Any]) -> dict[str, Any]:
         candidate = self.adversarial_candidate_answer(completion)
         return self.generator_result(candidate, candidate is not None)
+
+    async def adversarial_eval_metrics(self, completion: Any, example: dict[str, Any]) -> dict[str, float]:
+        """Extra per-rollout eval metrics, e.g. from an external judge. None by default."""
+        return {}
 
     # Candidates are injected verbatim (newlines and all) between explicit tags so the
     # judge sees the real formatting and multi-line answers cannot bleed into the prompt.
