@@ -47,6 +47,11 @@ class EvalConfig(BaseConfig):
     group_size: int = Field(1, ge=1)
     interval: int = Field(100, ge=1)
     max_completion_tokens: int | None = Field(None, description="None uses the train sampling's.")
+    keep_best: str | None = Field(
+        None,
+        description="An eval metric (higher is better): the weights of its best eval so far are copied to "
+        "<output_dir>/best, with the step and score in best.json. Needs filesystem weight broadcast.",
+    )
 
 
 WeightBroadcastConfig: TypeAlias = Annotated[

@@ -1,8 +1,11 @@
 import asyncio
 import importlib
+import json
 import random
+import shutil
 import time
 from dataclasses import dataclass, replace
+from pathlib import Path
 from statistics import correlation, fmean
 from typing import Any
 
@@ -28,9 +31,9 @@ from prime_rl.trainer.model import setup_tokenizer
 from prime_rl.transports.batch import setup_batch_sender
 from prime_rl.transports.batch.types import TrainingSample
 from prime_rl.transports.weights import setup_weight_receiver
-from prime_rl.transports.weights.base import WeightReceiver, write_ema_clock
+from prime_rl.transports.weights.base import FINISHED_MARKER, WeightReceiver, write_ema_clock
 from prime_rl.utils.config import cli
-from prime_rl.utils.logger import setup_logger
+from prime_rl.utils.logger import get_logger, setup_logger
 from prime_rl.utils.pathing import get_broadcast_dir, get_rollout_dir, get_step_path
 from prime_rl.utils.process import set_proc_title
 from prime_rl.utils.utils import clean_exit
@@ -129,6 +132,8 @@ def require_config(config: AdversarialRLConfig) -> None:
         raise ValueError("the judge env args must set pairwise = true exactly when judge_objective is pairwise.")
     if judge.group_size != 1:
         raise ValueError("judge group_size must be 1 for classifier training.")
+    if gen.eval is not None and gen.eval.keep_best and config.generator.trainer.weight_broadcast.type != "filesystem":
+        raise ValueError("eval.keep_best copies the generator's filesystem weight broadcasts.")
 
 
 def legacy_train_client(orch) -> vf.ClientConfig:
@@ -238,6 +243,35 @@ async def run_generator_eval(
         rollout["info"]["eval_step"] = step
         eval_rollouts.append(rollout)
     return eval_rollouts
+
+
+def keep_best(generator: RoleRuntime, output_dir: Path, score: float) -> None:
+    """Copy the evaluated weights (the generator's latest broadcast, plus its model's config and tokenizer files) to
+    <output_dir>/best, and record the step and score in <output_dir>/best.json. The trainer cannot prune that broadcast
+    before the next batch, which waits for this copy."""
+    staging = output_dir / "best.tmp"
+    shutil.rmtree(staging, ignore_errors=True)
+    broadcast = get_step_path(get_broadcast_dir(generator.config.orchestrator.output_dir), generator.ckpt_step)
+    shutil.copytree(broadcast, staging, ignore=shutil.ignore_patterns(FINISHED_MARKER))
+    for path in Path(generator.config.model.name).glob("*"):
+        if path.is_file() and path.suffix != ".safetensors" and not (staging / path.name).exists():
+            shutil.copy(path, staging)
+    shutil.rmtree(output_dir / "best", ignore_errors=True)
+    staging.rename(output_dir / "best")
+    (output_dir / "best.json").write_text(json.dumps({"step": generator.ckpt_step, "score": score}) + "\n")
+
+
+async def update_best(
+    eval_config: EvalConfig, generator: RoleRuntime, output_dir: Path, log_values: dict[str, float], best_score: float
+) -> float:
+    if eval_config.keep_best is None:
+        return best_score
+    score = log_values[f"eval/generator/metrics/{eval_config.keep_best}/mean"]
+    if score <= best_score:
+        return best_score
+    await asyncio.to_thread(keep_best, generator, output_dir, score)
+    get_logger().success(f"New best eval at generator step {generator.ckpt_step}: {score:.4f}")
+    return score
 
 
 def eval_log_values(eval_rollouts: list[vf.RolloutOutput]) -> dict[str, float]:
@@ -646,6 +680,9 @@ async def adversarial_orchestrate(config: AdversarialRLConfig) -> None:
                 f"num_examples={len(eval_examples)}, group_size={eval_config.group_size}"
             )
 
+        # The best eval so far, kept across resumes
+        best_path = config.output_dir / "best.json"
+        best_score = json.loads(best_path.read_text())["score"] if best_path.exists() else float("-inf")
         judge_gate_state = JudgeUpdateGateState()
         if resume_snapshot is not None:
             judge_gate_state.accuracy_ema = resume_snapshot["gate_accuracy_ema"]
@@ -673,6 +710,7 @@ async def adversarial_orchestrate(config: AdversarialRLConfig) -> None:
             )
             step0_values = eval_log_values(eval_rollouts)
             await monitors.log(step0_values, step=0)
+            best_score = await update_best(eval_config, generator, config.output_dir, step0_values, best_score)
             logger.success(f"Step 0 eval | Eval reward: {step0_values['eval/generator/reward/mean']:.4f}")
 
         if seed_task is not None:
@@ -832,6 +870,7 @@ async def adversarial_orchestrate(config: AdversarialRLConfig) -> None:
                     exclude_keys={"trajectory"},
                 )
                 log_values |= eval_log_values(eval_rollouts)
+                best_score = await update_best(eval_config, generator, config.output_dir, log_values, best_score)
             await monitors.log(log_values, step=step)
             logger.success(
                 f"Step {step} | Time: {time.perf_counter() - step_start:.2f}s | "
