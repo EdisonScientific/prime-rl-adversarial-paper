@@ -80,6 +80,7 @@ class DeslopGeneratorEnv(GeneratorEnv):
             eval_dataset=as_examples(sft_split(data_dir, "validation").select(range(128))),
             require_reasoning=require_reasoning,
         )
+        self.max_chars = max_chars
         self.eval_judge = eval_judge
         # Retries ride out the API's overload errors; the semaphore keeps them rare.
         self.eval_client = AsyncOpenAI(timeout=300, max_retries=10)
@@ -95,6 +96,13 @@ class DeslopGeneratorEnv(GeneratorEnv):
             return None
         _, text = split_think(completion)
         return text.strip() or None
+
+    def adversarial_generator_result(self, completion: Any, example: dict[str, Any]) -> dict[str, Any]:
+        """A text longer than max_chars fails the format, which keeps the judge's input (task and text) about as long
+        as the training examples. The eval judges every text."""
+        candidate = self.adversarial_candidate_answer(completion)
+        format_ok = candidate is not None and len(candidate) <= self.max_chars
+        return self.generator_result(candidate, format_ok)
 
     async def adversarial_eval_metrics(self, completion: Any, example: dict[str, Any]) -> dict[str, float]:
         """fooled: 1 when eval_judge takes the generated text for the real one, so its mean is the fooling rate."""
